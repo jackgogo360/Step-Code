@@ -664,6 +664,20 @@ async function executeToolCallsParallel(
 		}
 
 		finalizedCalls.push(async () => {
+			if (signal?.aborted) {
+				const abortedOutcome = notExecutedOutcome("Operation aborted", {
+					kind: "not_run",
+					reason: "aborted_before_start",
+				});
+				const finalized = {
+					toolCall,
+					result: abortedOutcome.result,
+					isError: abortedOutcome.isError,
+					notExecuted: abortedOutcome.notExecuted,
+				} satisfies FinalizedToolCallOutcome;
+				await emitToolExecutionEnd(finalized, config, signal, emit);
+				return finalized;
+			}
 			const executed = await executePreparedToolCall(preparation, assistantMessage, config, signal, emit);
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,

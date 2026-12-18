@@ -2176,4 +2176,68 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(messages.length).toBe(1);
 		expect(messages[0].role).toBe("assistant");
 	});
+
+	it("does not execute already-prepared parallel tools when abort fires during a later tool's preflight", async () => {
+		const executed: string[] = [];
+		const controller = new AbortController();
+		const tools: AgentTool[] = ["first", "second"].map((name) => ({
+			name,
+			label: name,
+			description: name,
+			parameters: Type.Object({}),
+			executionMode: "parallel",
+			async execute() {
+				executed.push(name);
+				return { content: [{ type: "text", text: name }], details: {} };
+			},
+		}));
+		let llmCalls = 0;
+		const stream = agentLoop(
+			[createUserMessage("go")],
+			{ systemPrompt: "", messages: [], tools },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				beforeToolCall: async ({ toolCall }) => {
+					if (toolCall.name === "second") controller.abort();
+					return undefined;
+				},
+			},
+			controller.signal,
+			() => {
+				const output = new MockAssistantStream();
+				const first = llmCalls++ === 0;
+				queueMicrotask(() => {
+					const message = first
+						? createAssistantMessage(
+								["first", "second"].map((name) => ({ type: "toolCall", id: name, name, arguments: {} })),
+								"toolUse",
+							)
+						: createAssistantMessage([{ type: "text", text: "continued" }]);
+					output.push({ type: "done", reason: first ? "toolUse" : "stop", message });
+				});
+				return output;
+			},
+		);
+		const events: AgentEvent[] = [];
+		for await (const event of stream) events.push(event);
+
+		expect(executed).toEqual([]);
+		const toolEnds = events.filter((e) => e.type === "tool_execution_end");
+		expect(toolEnds).toEqual([
+			expect.objectContaining({
+				toolName: "second",
+				isError: true,
+				executed: false,
+				notExecuted: { kind: "not_run", reason: "aborted_before_start" },
+			}),
+			expect.objectContaining({
+				toolName: "first",
+				isError: true,
+				executed: false,
+				notExecuted: { kind: "not_run", reason: "aborted_before_start" },
+			}),
+		]);
+	});
 });
+
