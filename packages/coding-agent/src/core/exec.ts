@@ -52,18 +52,48 @@ export async function execCommand(
 		let stdout = "";
 		let stderr = "";
 		let killed = false;
+		let exited = false;
 		let timeoutId: NodeJS.Timeout | undefined;
+		let forceKillTimer: NodeJS.Timeout | undefined;
+
+		const clearTimers = () => {
+			if (timeoutId) {
+				clearTimeout(timeoutId);
+				timeoutId = undefined;
+			}
+			if (forceKillTimer) {
+				clearTimeout(forceKillTimer);
+				forceKillTimer = undefined;
+			}
+		};
+
+		proc.once("exit", () => {
+			exited = true;
+			if (forceKillTimer) {
+				clearTimeout(forceKillTimer);
+				forceKillTimer = undefined;
+			}
+		});
 
 		const killProcess = () => {
-			if (!killed) {
+			if (!killed && !exited) {
 				killed = true;
-				proc.kill("SIGTERM");
-				// Force kill after 5 seconds if SIGTERM doesn't work
-				setTimeout(() => {
-					if (!proc.killed) {
-						proc.kill("SIGKILL");
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Child may already be exiting.
+				}
+				// Force kill after 5 seconds if SIGTERM doesn't terminate the child
+				forceKillTimer = setTimeout(() => {
+					if (!exited) {
+						try {
+							proc.kill("SIGKILL");
+						} catch {
+							// Child may have exited concurrently.
+						}
 					}
 				}, 5000);
+				forceKillTimer.unref?.();
 			}
 		};
 
@@ -95,14 +125,15 @@ export async function execCommand(
 		// held open by detached descendants.
 		waitForChildProcess(proc)
 			.then((code) => {
-				if (timeoutId) clearTimeout(timeoutId);
+				clearTimers();
 				if (options?.signal) {
 					options.signal.removeEventListener("abort", killProcess);
 				}
-				resolve({ stdout, stderr, code: code ?? 0, killed });
+				const exitCode = killed ? (code === null || code === 0 ? 1 : code) : (code ?? 1);
+				resolve({ stdout, stderr, code: exitCode, killed });
 			})
 			.catch((_err) => {
-				if (timeoutId) clearTimeout(timeoutId);
+				clearTimers();
 				if (options?.signal) {
 					options.signal.removeEventListener("abort", killProcess);
 				}
